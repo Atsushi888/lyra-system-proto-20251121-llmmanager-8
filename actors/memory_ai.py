@@ -253,6 +253,21 @@ class MemoryAI:
             "raw_reply": reply_text,
         }
 
+    def get_all_records(self) -> List[Dict[str, Any]]:
+        """
+        メモリファイルをすべて読み込んで返す。
+        形式:
+        [
+            {"round": int, "user": "...", "reply": "...", "summary": "..."},
+            ...
+        ]
+        """
+        try:
+            self.load_records()  # self.records に読み込まれる
+            return self.records
+        except Exception as e:
+            return []
+
     # ============================
     # 公開: コンテキスト構築
     # ============================
