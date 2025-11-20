@@ -1,4 +1,3 @@
-# llm/llm_manager.py
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -31,8 +30,14 @@ class LLMManager:
     """
     LLM モデル群のメタ情報を管理するクラス。
 
-    ・モデルの登録／優先度／有効／無効など「設定のレジストリ」が主な役割
-    ・実際の API 呼び出しは、内部に持っている LLMRouter に委譲する
+    役割はあくまで「設定のレジストリ」であって、
+    ここから直接 API 呼び出しは行わない……のだけれど、
+
+    - 互換性のために MemoryAI などから使われる `call_model()` だけは
+      ここに薄いラッパとして残しておく。
+
+    実際の呼び出しは LLMRouter が行い、
+    どのメソッドを呼ぶかは `router_fn` で決まる。
     """
 
     # persona_id ごとのシングルトン管理
@@ -49,9 +54,11 @@ class LLMManager:
         if persona_id in cls._POOL:
             return cls._POOL[persona_id]
 
+        # 新規作成
         manager = cls(persona_id=persona_id)
 
-        # ここで標準3モデルを登録（llm_default.yaml 未使用でも動く）
+        # デフォルト構成（必要に応じて llm_default.yaml 読み込みなどを
+        # この直前 or 直後に追加しても良い）
         manager.register_gpt4o(priority=3.0, enabled=True)
         manager.register_gpt51(priority=2.0, enabled=True)
         manager.register_hermes(priority=1.0, enabled=True)
@@ -64,7 +71,7 @@ class LLMManager:
         self.persona_id = persona_id
         # name -> LLMModelConfig
         self._models: Dict[str, LLMModelConfig] = {}
-        # 実際の呼び出しを担当するルーター
+        # 互換性用：内部で使うルーター
         self._router = LLMRouter()
 
     # ==============================
@@ -80,7 +87,9 @@ class LLMManager:
         enabled: bool = True,
         extra: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """汎用のモデル登録メソッド。"""
+        """
+        汎用のモデル登録メソッド。
+        """
         cfg = LLMModelConfig(
             name=name,
             vendor=vendor,
@@ -94,7 +103,10 @@ class LLMManager:
     # --- 便利メソッド（標準3モデル） --------------------
 
     def register_gpt4o(self, *, priority: float = 3.0, enabled: bool = True) -> None:
-        """gpt-4o 系のモデル登録ヘルパ。"""
+        """
+        gpt-4o 系のモデルを登録するためのヘルパ。
+        実際の呼び出しは LLMRouter.call_gpt4o() を使う前提。
+        """
         self.register_model(
             "gpt4o",
             vendor="openai",
@@ -108,7 +120,10 @@ class LLMManager:
         )
 
     def register_gpt51(self, *, priority: float = 2.0, enabled: bool = True) -> None:
-        """gpt-5.1 系のモデル登録ヘルパ。"""
+        """
+        gpt-5.1 系のモデルを登録するためのヘルパ。
+        実際の呼び出しは LLMRouter.call_gpt51() を使う前提。
+        """
         self.register_model(
             "gpt51",
             vendor="openai",
@@ -122,7 +137,10 @@ class LLMManager:
         )
 
     def register_hermes(self, *, priority: float = 1.0, enabled: bool = True) -> None:
-        """Hermes 系（OpenRouter）のモデル登録ヘルパ。"""
+        """
+        Hermes 系（OpenRouter）のモデルを登録するためのヘルパ。
+        実際の呼び出しは LLMRouter.call_hermes() を使う前提。
+        """
         self.register_model(
             "hermes",
             vendor="openrouter",
@@ -136,39 +154,12 @@ class LLMManager:
         )
 
     # ==============================
-    # 実際の呼び出し
-    # ==============================
-    def call_model(
-        self,
-        model_name: str,
-        messages: List[Dict[str, str]],
-        **kwargs: Any,
-    ) -> str:
-        """
-        ModelsAI から呼ばれる実行用メソッド。
-
-        - 登録されている model_name を探す
-        - router_fn に対応する LLMRouter のメソッドを呼び出す
-        - 返ってきた text（文字列）をそのまま返す
-        """
-        cfg = self._models.get(model_name)
-        if cfg is None:
-            raise ValueError(f"Unknown model: {model_name}")
-
-        fn = getattr(self._router, cfg.router_fn, None)
-        if fn is None:
-            raise AttributeError(
-                f"LLMRouter has no method '{cfg.router_fn}' for model '{model_name}'"
-            )
-
-        # LLMRouter 側は `call_xxx(messages=..., **kwargs)` という想定
-        return fn(messages=messages, **kwargs)
-
-    # ==============================
     # 取得系
     # ==============================
     def get_model_props(self) -> Dict[str, Dict[str, Any]]:
-        """ModelsAI / View で使いやすい形で返す。"""
+        """
+        ModelsAI / View で使いやすいように dict 化した形で返す。
+        """
         result: Dict[str, Dict[str, Any]] = {}
         for name, cfg in self._models.items():
             result[name] = {
@@ -181,7 +172,9 @@ class LLMManager:
         return result
 
     def get_models_sorted(self) -> Dict[str, Dict[str, Any]]:
-        """priority の高い順にソートした dict を返す。"""
+        """
+        priority の高い順にソート済みの dict を返すヘルパ。
+        """
         items = sorted(
             self._models.items(),
             key=lambda kv: kv[1].priority,
@@ -199,13 +192,45 @@ class LLMManager:
         return result
 
     # ==============================
+    # 互換性用のラッパ: call_model
+    # ==============================
+    def call_model(
+        self,
+        model_name: str,
+        messages: List[Dict[str, str]],
+    ) -> Any:
+        """
+        旧仕様との互換性のための薄いラッパ。
+
+        MemoryAI などがまだ `llm_manager.call_model("gpt51", messages)`
+        のように呼んでくる想定なので、その呼び出しを受け止めて
+        内部で LLMRouter の適切なメソッドへ振り分ける。
+
+        戻り値は LLMRouter 側の戻り値をそのまま返す
+        （通常は (reply_text, usage) のタプル or reply_text 文字列）。
+        """
+        cfg = self._models.get(model_name)
+        if cfg is None:
+            raise ValueError(f"unknown model: {model_name}")
+
+        if not cfg.enabled:
+            raise RuntimeError(f"model '{model_name}' is disabled")
+
+        fn_name = cfg.router_fn
+        fn = getattr(self._router, fn_name, None)
+        if fn is None:
+            raise RuntimeError(f"router has no function '{fn_name}'")
+
+        # 実際の LLM 呼び出し
+        return fn(messages)  # type: ignore[misc]
+
+    # ==============================
     # YAML ロード（将来拡張用のダミー実装）
     # ==============================
     def load_default_config(self, path: Optional[str] = None) -> bool:
         """
-        llm_default.yaml から設定を読み込む。
-
-        無くても動くようにしてあるので、今は「読めれば True / 読めなければ False」くらいの扱い。
+        llm_default.yaml から設定を読み込むためのメソッド。
+        いまは「ファイルがあれば読む / 無ければ False」を返す簡易版。
         """
         import os
 
