@@ -8,7 +8,7 @@ from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from llm.llm_manager import LLMManager
+from llm.llm_router import LLMRouter
 
 
 @dataclass
@@ -17,7 +17,7 @@ class MemoryRecord:
     長期記憶 1 件分の構造。
 
     - id:        一意なID（作成時刻 + ラウンド番号など）
-    - round_id:  会話ログ上のラウンド番号
+    - round_id:  会話ログ上のラウンド番号（任意）
     - importance:重要度 1〜5（5が最重要）
     - summary:   記憶の要約（日本語）
     - tags:      "関係性", "感情", "設定" などのタグ
@@ -37,7 +37,7 @@ class MemoryRecord:
 
 class MemoryAI:
     """
-    Lyra-System 用の記憶管理クラス（v0.1 / JSON 永続化版）。
+    Lyra-System 用の記憶管理クラス（v0.1 / Standard）。
 
     役割:
       - 1ターンの会話（ユーザー発話 + 最終返答）から、
@@ -49,24 +49,23 @@ class MemoryAI:
     特徴:
       - importance (1〜5) × 新しさ でソートして利用
       - v0.1 ではまだベクトル検索は行わない（シンプル優先）
+      - 後からプロンプトや importance ロジックを強化しやすい設計
     """
 
     def __init__(
         self,
-        llm_manager: LLMManager,
+        router: LLMRouter,
         persona_id: str = "default",
         base_dir: str = "data/memory",
         model_name: str = "gpt51",
         max_store_items: int = 200,
-        temperature: float = 0.2,
-        max_tokens: int = 400,
     ) -> None:
         """
         Parameters
         ----------
-        llm_manager:
-            LLMManager インスタンス。
-            内部で LLMRouter を保持している前提。
+        router:
+            LLMRouter インスタンス。
+            call_gpt4o / call_gpt51 / call_hermes を持つことを想定。
 
         persona_id:
             記憶ファイルを分けるための ID。
@@ -81,13 +80,11 @@ class MemoryAI:
         max_store_items:
             記憶の最大保持件数。超えた分は低重要度・古いものから削除する。
         """
-        self.llm_manager = llm_manager
+        self.router = router
         self.persona_id = persona_id
         self.base_dir = base_dir
         self.model_name = model_name
         self.max_store_items = max_store_items
-        self.temperature = float(temperature)
-        self.max_tokens = int(max_tokens)
 
         os.makedirs(self.base_dir, exist_ok=True)
         self.file_path = os.path.join(self.base_dir, f"{self.persona_id}.json")
@@ -112,7 +109,7 @@ class MemoryAI:
             with open(self.file_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
         except Exception:
-            # 壊れていたら空からやり直す
+            # 何かあったら空からやり直す（壊れたファイルで落ちないように）
             self.memories = []
             return
 
@@ -127,9 +124,7 @@ class MemoryAI:
                         round_id=int(item.get("round_id", 0)),
                         importance=int(item.get("importance", 1)),
                         summary=str(item.get("summary", "")),
-                        tags=list(item.get("tags", []))
-                        if isinstance(item.get("tags"), list)
-                        else [],
+                        tags=list(item.get("tags", [])) if isinstance(item.get("tags"), list) else [],
                         created_at=str(item.get("created_at", "")),
                         source_user=str(item.get("source_user", "")),
                         source_assistant=str(item.get("source_assistant", "")),
@@ -148,15 +143,6 @@ class MemoryAI:
         data = [asdict(m) for m in self.memories]
         with open(self.file_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-
-    # ============================
-    # 公開: 記憶一覧取得（ビュー用）
-    # ============================
-    def get_all_records(self) -> List[MemoryRecord]:
-        """
-        デバッグビュー用：現在保持している MemoryRecord をそのまま返す。
-        """
-        return list(self.memories)
 
     # ============================
     # 公開: 記憶更新
@@ -181,116 +167,90 @@ class MemoryAI:
 
         round_id:
             このターンのラウンド番号（ログ上の通し番号）。
+            無くても動くが、デバッグ・分析用に付けておくと便利。
 
         Returns
         -------
         Dict[str, Any]:
             {
-              "status": "ok" | "skip" | "error",
-              "added": int,
-              "total": int,
-              "reason": str,
-              "raw_reply": str,
-              "records": [MemoryRecord ... を dict 化したもの],
-              "error": Optional[str],
+              "added": [MemoryRecord ... を dict 化したもの],
+              "reason": "LLM が返した簡単な説明など（将来拡張用）",
+              "raw_reply": "LLM 生テキスト（デバッグ用）",
             }
         """
         user_text = self._extract_last_user_content(messages)
 
         if not user_text and not final_reply:
-            return {
-                "status": "skip",
-                "added": 0,
-                "total": len(self.memories),
-                "reason": "empty_turn",
-                "raw_reply": "",
-                "records": [],
-                "error": None,
-            }
+            return {"added": [], "reason": "empty_turn", "raw_reply": ""}
 
         prompt = self._build_update_prompt(user_text, final_reply)
 
         # 記憶抽出用 LLM 呼び出し
         reply_text = self._call_model_with_prompt(prompt)
 
-        if not reply_text:
-            return {
-                "status": "skip",
-                "added": 0,
-                "total": len(self.memories),
-                "reason": "no_reply",
-                "raw_reply": "",
-                "records": [],
-                "error": None,
-            }
-
         added_records: List[MemoryRecord] = []
         reason = ""
-        error: Optional[str] = None
 
-        # JSON パース（壊れていても落ちないように）
-        try:
-            parsed = json.loads(reply_text)
-        except Exception:
-            parsed = None
+        if reply_text:
+            # JSON を期待するが、壊れていても死なないようにする
+            try:
+                parsed = json.loads(reply_text)
+            except Exception:
+                parsed = None
 
-        items = None
-        if isinstance(parsed, dict):
-            reason = str(parsed.get("reason", ""))
-            items = parsed.get("memories")
+            if isinstance(parsed, dict):
+                reason = str(parsed.get("reason", ""))
+                items = parsed.get("memories")
+            else:
+                items = None
 
-        if isinstance(items, list):
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
 
-                summary = str(item.get("summary", "")).strip()
-                if not summary:
-                    continue
+                    summary = str(item.get("summary", "")).strip()
+                    if not summary:
+                        continue
 
-                # importance は 1〜5 にクリップ
-                try:
-                    importance_raw = int(item.get("importance", 1))
-                except Exception:
-                    importance_raw = 1
-                importance = max(1, min(5, importance_raw))
+                    # importance は 1〜5 の範囲にクリップ
+                    try:
+                        importance_raw = int(item.get("importance", 1))
+                    except Exception:
+                        importance_raw = 1
+                    importance = max(1, min(5, importance_raw))
 
-                tags_val = item.get("tags") or []
-                if not isinstance(tags_val, list):
-                    tags_val = []
-                tags = [str(t) for t in tags_val]
+                    tags = item.get("tags") or []
+                    if not isinstance(tags, list):
+                        tags = []
+                    tags = [str(t) for t in tags]
 
-                created_at = datetime.now(timezone.utc).isoformat()
-                mem_id = f"{created_at}_{round_id}"
+                    created_at = datetime.now(timezone.utc).isoformat()
+                    mem_id = f"{created_at}_{round_id}"
 
-                rec = MemoryRecord(
-                    id=mem_id,
-                    round_id=round_id,
-                    importance=importance,
-                    summary=summary,
-                    tags=tags,
-                    created_at=created_at,
-                    source_user=user_text,
-                    source_assistant=final_reply,
-                )
-                self.memories.append(rec)
-                added_records.append(rec)
+                    rec = MemoryRecord(
+                        id=mem_id,
+                        round_id=round_id,
+                        importance=importance,
+                        summary=summary,
+                        tags=tags,
+                        created_at=created_at,
+                        source_user=user_text,
+                        source_assistant=final_reply,
+                    )
+                    self.memories.append(rec)
+                    added_records.append(rec)
 
-            # importance が低いものから順に間引く
-            self._trim_memories(max_items=self.max_store_items)
-            # 保存
-            self.save()
+                # importance が低いものから順に間引く
+                self._trim_memories(max_items=self.max_store_items)
 
-        status = "ok" if added_records else "skip"
+                # 保存
+                self.save()
 
         return {
-            "status": status,
-            "added": len(added_records),
-            "total": len(self.memories),
+            "added": [asdict(r) for r in added_records],
             "reason": reason,
             "raw_reply": reply_text,
-            "records": [asdict(r) for r in added_records],
-            "error": error,
         }
 
     # ============================
@@ -307,7 +267,10 @@ class MemoryAI:
         v0.1 では:
           - importance の高い順
           - 同じ importance 内では新しい順
-        で最大 max_items 件を取り出し、箇条書きテキストにまとめる。
+        で最大 max_items 件を取り出し、簡易な箇条書きテキストにまとめる。
+
+        ※ user_query は将来の relevance 判定用のために受け取っているが、
+          v0.1 ではまだ使っていない（シグネチャ確保）。
         """
         if not self.memories:
             return ""
@@ -320,6 +283,7 @@ class MemoryAI:
         )
 
         picked = sorted_mems[:max_items]
+
         if not picked:
             return ""
 
@@ -327,8 +291,7 @@ class MemoryAI:
         for m in picked:
             lines.append(f"- {m.summary}")
 
-        # ここはペルソナ依存の文言でもよいが、汎用的に記述
-        context = "これまでに覚えている大切なこと:\n" + "\n".join(lines)
+        context = "フローリアがこれまでに覚えている大切なこと:\n" + "\n".join(lines)
         return context
 
     # ============================
@@ -336,29 +299,32 @@ class MemoryAI:
     # ============================
     def _call_model_with_prompt(self, prompt: str) -> str:
         """
-        LLMManager と model_name を使って、内部的に LLM を 1 回呼び出す。
+        router と model_name を使って、内部的に LLM を 1 回呼び出す。
         Memory 抽出専用の小さなユーティリティ。
         """
-        messages = [{"role": "user", "content": prompt}]
-
-        try:
-            raw = self.llm_manager.call_model(
-                name=self.model_name,
-                messages=messages,
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
-            )
-        except Exception:
-            return ""
-
-        # call_model は (reply_text, usage) を返す設計
-        if isinstance(raw, tuple) and raw:
-            reply_text = raw[0]
+        # model_name から呼ぶべきメソッドを決定
+        if self.model_name == "gpt51":
+            fn_name = "call_gpt51"
+        elif self.model_name == "gpt4o":
+            fn_name = "call_gpt4o"
+        elif self.model_name == "hermes":
+            fn_name = "call_hermes"
         else:
-            reply_text = raw
+            # デフォルトは gpt51
+            fn_name = "call_gpt51"
 
-        if not isinstance(reply_text, str):
-            return ""
+        if not hasattr(self.router, fn_name):
+            raise RuntimeError(f"MemoryAI: router has no method '{fn_name}' for model '{self.model_name}'")
+
+        fn = getattr(self.router, fn_name)
+
+        messages = [
+            {"role": "user", "content": prompt}
+        ]
+
+        # LLMRouter は (reply_text, usage) を返す前提
+        # temperature/max_tokens はデフォルト任せでも良いが、軽く抑えめにしてもよい
+        reply_text, usage = fn(messages=messages)  # type: ignore[call-arg]
 
         return reply_text or ""
 
