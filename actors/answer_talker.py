@@ -62,8 +62,9 @@ class AnswerTalker:
         self.models_ai = ModelsAI(self.model_props)
         self.judge_ai = JudgeAI2(self.model_props)
         self.composer_ai = ComposerAI()
+        # MemoryAI 初期化（models_ai.router を共有）
         self.memory_ai = MemoryAI(
-            llm_manager=self.llm_manager,
+            router=self.models_ai.router,
             persona_id=persona_id,
             model_name=memory_model,
         )
