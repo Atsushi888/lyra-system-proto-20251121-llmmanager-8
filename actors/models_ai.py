@@ -1,25 +1,16 @@
 # actors/models_ai.py
-
 from __future__ import annotations
 from typing import Dict, Any, List
 
 from llm.llm_router import LLMRouter
-from llm.llm_manager import LLMManager
 
 
 class ModelsAI:
-    """
-    複数の LLM モデルを束ねて呼び出すヘルパ。
-
-    - AnswerTalker からは LLMManager インスタンスを受け取る
-    - 毎回 collect() のたびに LLMManager.get_model_props() で
-      最新のモデル定義を取得してループする
-    """
-
-    def __init__(self, llm_manager: LLMManager) -> None:
+    def __init__(self, model_props: Dict[str, Dict[str, Any]]) -> None:
+        # 実際の API 呼び出し担当
         self.router = LLMRouter()
-        # ここでは「設定レジストリ」としての LLMManager を保持しておく
-        self.llm_manager = llm_manager
+        # AnswerTalker から渡された「モデル定義 dict」
+        self.model_props = model_props or {}
 
     def _normalize_result(self, result: Any) -> Dict[str, Any]:
         reply_text = None
@@ -42,15 +33,12 @@ class ModelsAI:
 
     def collect(self, messages: List[Dict[str, str]]) -> Dict[str, Any]:
         """
-        Persona.build_messages() で組み立てた messages を全モデルに投げ、
-        それぞれの結果をまとめて返す。
+        model_props に登録されている各モデルについて、
+        LLMRouter の router_fn で指定された関数を呼び出して結果を集める。
         """
         results: Dict[str, Any] = {}
 
-        # ★ ここで毎回、LLMManager からモデル定義を取得
-        model_props = self.llm_manager.get_model_props()
-
-        for name, props in model_props.items():
+        for name, props in self.model_props.items():
             enabled = props.get("enabled", True)
             if not enabled:
                 results[name] = {
