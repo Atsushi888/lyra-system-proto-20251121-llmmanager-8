@@ -59,7 +59,7 @@ class AnswerTalker:
         self.llm_meta: Dict[str, Any] = llm_meta
         st.session_state["llm_meta"] = self.llm_meta
 
-        self.models_ai = ModelsAI(self.llm_manager)
+        self.models_ai = ModelsAI(self.model_props)
         self.judge_ai = JudgeAI2(self.model_props)
         self.composer_ai = ComposerAI()
         self.memory_ai = MemoryAI(
